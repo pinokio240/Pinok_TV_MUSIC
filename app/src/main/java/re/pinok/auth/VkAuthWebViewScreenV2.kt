@@ -12,6 +12,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.background
@@ -25,15 +27,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -50,8 +53,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
@@ -89,6 +98,9 @@ import re.pinok.util.AppLog
  *  - PendingAuthResult (SSO callback)
  */
 private const val TAG = "VkAuthWebViewV2"
+
+// #TV-NAV-MIXED (2027-01-02): нативные кнопки, доступные с пульта после выхода за край страницы.
+private enum class NativeFocus { CANCEL, OFFLINE, POPUP_CLOSE }
 
 /**
  * #SSO-DEEPLINK-FIX: Chrome Mobile User-Agent БЕЗ WebView-маркера.
@@ -178,6 +190,36 @@ fun VkAuthWebViewScreenV2(
     var webViewEpoch by remember { mutableIntStateOf(0) }
     var rendererFailed by remember { mutableStateOf(false) }
     var isExchanging by remember { mutableStateOf(false) }
+    // #TV-POPUP (2027-01-02): всплывающее окно WebView (window.open из VK ID).
+    // onCreateWindow создаёт WebView, но раньше он нигде не показывался —
+    // теперь отображаем оверлеем поверх основного WebView и даём закрыть
+    // кнопкой «Закрыть окно» / пультом «Назад» / JS window.close().
+    var popupWebView by remember { mutableStateOf<WebView?>(null) }
+    // #TV-NAV-MIXED (2027-01-02): нативная кнопка, на которой сейчас фокус пульта
+    // (null — фокус «в WebView»). Управляет переключением WebView ↔ Compose-кнопки.
+    var nativeTarget by remember { mutableStateOf<NativeFocus?>(null) }
+    val cancelFocus = remember { FocusRequester() }
+    val offlineFocus = remember { FocusRequester() }
+    val popupCloseFocus = remember { FocusRequester() }
+
+    // Закрытие всплывающего окна: убрать из иерархии и уничтожить.
+    val closePopup: (WebView?) -> Unit = remember {
+        { wv ->
+            val p = wv ?: popupWebView
+            if (p != null) {
+                popupWebView = null
+                nativeTarget = null
+                TvWebKeyRouter.webMode = true
+                try {
+                    val par = p.parent
+                    if (par is android.view.ViewGroup) par.removeView(p)
+                } catch (_: Exception) {}
+                try { p.stopLoading() } catch (_: Exception) {}
+                try { p.destroy() } catch (_: Exception) {}
+                AppLog.i(TAG, "popup WebView закрыт")
+            }
+        }
+    }
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -386,14 +428,15 @@ fun VkAuthWebViewScreenV2(
                 }
 
                 if (System.currentTimeMillis() - startTime > timeoutMs) {
-                    withContext(Dispatchers.Main) {
-                        statusText = if (silentMode)
-                            "Не удалось автоматически войти. Возврат на экран входа."
-                        else
-                            "Таймаут авторизации. Вернитесь и попробуйте снова."
-                        handleClose()
+                    if (silentMode) {
+                        withContext(Dispatchers.Main) {
+                            statusText = "Не удалось автоматически войти. Возврат на экран входа."
+                            handleClose()
+                        }
+                        return@launch
                     }
-                    return@launch
+                    // #TV-AUTH-WINDOW (2027-01-02): при ручном входе окно по таймауту НЕ закрываем —
+                    // пользователь сам закрывает его кнопкой Назад/Отмена. Polling продолжается.
                 }
 
                 // P2-9: адаптивный интервал.
@@ -497,11 +540,122 @@ fun VkAuthWebViewScreenV2(
                 AppLog.i(TAG, "onDispose: WebView destroyed ($reason)")
                 webViewRef = null
             }
+            // #TV-POPUP: уничтожаем всплывающее окно вместе с экраном.
+            popupWebView?.let { p ->
+                popupWebView = null
+                try {
+                    val par = p.parent
+                    if (par is android.view.ViewGroup) par.removeView(p)
+                } catch (_: Exception) {}
+                try { p.destroy() } catch (_: Exception) {}
+            }
+            // #TV-WEB-NAV: экран ушёл — снимаем маршрутизацию D-pad (если она была на нас).
+            TvWebKeyRouter.target = null
+            TvWebKeyRouter.resetKeyboardMode()
         }
     }
 
     val errorMessage = null  // Error overlay убран — кнопки Отмена/Офлайн достаточно.
     val hideWebView = isExchanging || silentMode
+
+    // #TV-WEB-NAV (2027-01-02): D-pad пульта отправляем в JS страницы, когда страница
+    // видима и загружена (или открыто всплывающее окно). В остальных состояниях
+    // (загрузка, оверлей ошибки renderer'а, обмен токена) клавиши идут в Compose.
+    DisposableEffect(popupWebView, pageStartedReceived, rendererFailed, hideWebView) {
+        val popup = popupWebView
+        val newTarget = when {
+            popup != null -> popup
+            !hideWebView && !rendererFailed && pageStartedReceived -> webViewRef
+            else -> null
+        }
+        TvWebKeyRouter.target = newTarget
+        TvWebKeyRouter.webMode = true
+        nativeTarget = null
+        AppLog.d(TAG, "#TV-WEB-NAV target=" + (newTarget != null))
+        newTarget?.post {
+            try { if (!newTarget.hasFocus()) newTarget.requestFocus() } catch (_: Exception) {}
+        }
+        onDispose {
+            TvWebKeyRouter.target = null
+        }
+    }
+
+    // #TV-NAV-MIXED (2027-01-02): переключение фокуса WebView ↔ нативные кнопки.
+    // Край страницы (JS вернул 'edge') → фокус на соответствующую кнопку;
+    // выход за пределы кнопок (Compose не обработал стрелку) → обратно в WebView.
+    DisposableEffect(Unit) {
+        TvWebKeyRouter.onWebEdge = { dir ->
+            val target: NativeFocus? = when {
+                popupWebView != null -> NativeFocus.POPUP_CLOSE
+                dir == "down" -> NativeFocus.CANCEL
+                dir == "right" -> NativeFocus.OFFLINE
+                else -> null
+            }
+            if (target != null) {
+                nativeTarget = target
+                TvWebKeyRouter.enterNativeMode()
+                val wv = popupWebView ?: webViewRef
+                try { wv?.clearFocus() } catch (_: Exception) {}
+                AppLog.d(TAG, "#TV-NAV-MIXED: край страницы ($dir) → нативная кнопка $target")
+            }
+        }
+        TvWebKeyRouter.onEnterWeb = {
+            nativeTarget = null
+            TvWebKeyRouter.webMode = true
+            val wv = popupWebView ?: webViewRef
+            try { wv?.requestFocus() } catch (_: Exception) {}
+            AppLog.d(TAG, "#TV-NAV-MIXED: возврат фокуса в WebView")
+        }
+        onDispose {
+            TvWebKeyRouter.onWebEdge = null
+            TvWebKeyRouter.onEnterWeb = null
+            TvWebKeyRouter.webMode = true
+        }
+    }
+
+    LaunchedEffect(nativeTarget) {
+        when (nativeTarget) {
+            NativeFocus.CANCEL -> runCatching { cancelFocus.requestFocus() }
+            NativeFocus.OFFLINE -> runCatching { offlineFocus.requestFocus() }
+            NativeFocus.POPUP_CLOSE -> runCatching { popupCloseFocus.requestFocus() }
+            null -> {}
+        }
+    }
+
+    // #TV-KBD-REDO (2027-01-02): видимость клавиатуры — наш собственный флаг (WindowInsets
+    // в окне-диалоге IME не сообщает). Клавиатура открыта → скрываем нижнюю панель и
+    // прокручиваем поле ввода; следим, не скрыла ли её система (Back/IME).
+    val imeVisible = TvWebKeyRouter.keyboardVisible
+    LaunchedEffect(imeVisible) {
+        if (!imeVisible) {
+            TvWebKeyRouter.keyboardPinned = false
+        } else {
+            val wv = popupWebView ?: webViewRef
+            if (wv != null) {
+                wv.postDelayed({
+                    try {
+                        wv.evaluateJavascript(
+                            "(function(){try{return (window.__tvNavEnsureVisible ? window.__tvNavEnsureVisible() : 'none')}catch(e){return 'err'}})()",
+                            null,
+                        )
+                    } catch (_: Exception) {}
+                }, 250L)
+            }
+            while (TvWebKeyRouter.keyboardVisible) {
+                delay(400L)
+                TvWebKeyRouter.syncKeyboardVisibility()
+            }
+        }
+    }
+
+    // #TV-POPUP: пульт «Назад» при открытом всплывающем окне закрывает окно,
+    // а не весь экран входа.
+    val popupOpen = popupWebView != null
+    if (popupOpen) {
+        BackHandler {
+            closePopup(popupWebView)
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize().systemBarsPadding()) {
         // #BLACKSCREEN-NORENDER (2026-09-24): фон-подложка + лоадер ПОД WebView.
@@ -537,6 +691,22 @@ fun VkAuthWebViewScreenV2(
         AndroidView(
             modifier = Modifier
                 .fillMaxSize()
+                // #TV-KBD: WebView заканчивается НАД нижней панелью, чтобы панель не перекрывала
+                // форму; при открытой клавиатуре панель скрыта — оставляем лишь небольшой отступ.
+                .padding(bottom = if (imeVisible) 8.dp else 96.dp)
+                .onSizeChanged { _ ->
+                    val wv = webViewRef
+                    if (wv != null) {
+                        wv.postDelayed({
+                            try {
+                                wv.evaluateJavascript(
+                                    "(function(){try{return (window.__tvNavEnsureVisible ? window.__tvNavEnsureVisible() : 'none')}catch(e){return 'err'}})()",
+                                    null,
+                                )
+                            } catch (_: Exception) {}
+                        }, 150L)
+                    }
+                }
                 .then(if (hideWebView || !pageStartedReceived) Modifier.alpha(0f) else Modifier),
             factory = { ctx ->
                 AppLog.i(TAG, "factory: создаём FixedInputWebView")
@@ -733,6 +903,8 @@ fun VkAuthWebViewScreenV2(
                             try {
                                 view.evaluateJavascript(VK_2FA_CURSOR_FIX_JS, null)
                                 view.evaluateJavascript(VK_INPUT_HARDENING_JS, null)
+                                // #TV-WEB-NAV: навигация с пульта (подсветка + стрелки + OK).
+                                view.evaluateJavascript(VK_TV_DPAD_JS, null)
                             } catch (e: Exception) {
                                 AppLog.w(TAG, "JS injection failed (onPageStarted): ${e.message}")
                             }
@@ -770,6 +942,8 @@ fun VkAuthWebViewScreenV2(
                             try {
                                 view.evaluateJavascript(VK_2FA_CURSOR_FIX_JS, null)
                                 view.evaluateJavascript(VK_INPUT_HARDENING_JS, null)
+                                // #TV-WEB-NAV: повторная инъекция после полной загрузки (SPA VK).
+                                view.evaluateJavascript(VK_TV_DPAD_JS, null)
                                 // #CALLS-AUTOCLICK (временный): на id.vk.ru/auth автоматически
                                 // нажимаем кнопку подтверждения входа (по тексту). Чтобы flow
                                 // дошёл до onTokenReceived → getCallToken без ручного клика.
@@ -974,29 +1148,70 @@ fun VkAuthWebViewScreenV2(
                             isUserGesture: Boolean,
                             resultMsg: android.os.Message,
                         ): Boolean {
-                            // VK ID SDK может открывать window.open (например, для QR-логина).
-                            // Создаём новый WebView в том же контексте с теми же настройками.
-                            // API contract: resultMsg.obj — это WebView.WebViewTransport.
-                            // Кладём в него новый WebView и sendToTarget().
+                            // #TV-POPUP (2027-01-02): VK ID открывает window.open (QR-логин,
+                            // диалоги). Раньше WebView создавался, но НЕ показывался и не
+                            // закрывался. Теперь создаём окно с теми же настройками,
+                            // показываем оверлеем (popupWebView) и умеем закрывать:
+                            // кнопка «Закрыть окно», пульт «Назад», JS window.close().
                             AppLog.i(TAG, "onCreateWindow: isDialog=$isDialog, isUserGesture=$isUserGesture")
+                            val transport = resultMsg.obj as? WebView.WebViewTransport
+                            if (transport == null) {
+                                AppLog.w(TAG, "onCreateWindow: transport == null — окно не создано")
+                                return false
+                            }
                             val newWebView = FixedInputWebView(view.context)
                             newWebView.settings.apply {
                                 javaScriptEnabled = true
                                 domStorageEnabled = true
+                                allowContentAccess = true
+                                allowFileAccess = true
+                                setSupportZoom(false)
+                                builtInZoomControls = false
+                                displayZoomControls = false
+                                layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
                                 userAgentString = chromeMobileUserAgent(view.context)
+                                @Suppress("DEPRECATION")
+                                saveFormData = false
+                                javaScriptCanOpenWindowsAutomatically = true
                                 cacheMode = WebSettings.LOAD_DEFAULT
+                                @Suppress("DEPRECATION")
+                                defaultTextEncodingName = "UTF-8"
                             }
+                            newWebView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+                            newWebView.isFocusable = true
+                            newWebView.isFocusableInTouchMode = true
+                            // #TV-KBD: JS-мост показа клавиатуры при фокусе в поле ввода.
+                            attachTvNavBridge(newWebView)
+                            try {
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(newWebView, true)
+                                CookieManager.getInstance().setAcceptCookie(true)
+                            } catch (_: Exception) {}
                             newWebView.webViewClient = view.webViewClient
                             newWebView.webChromeClient = view.webChromeClient
-                            val transport = resultMsg.obj as? WebView.WebViewTransport
-                            if (transport != null) {
-                                transport.webView = newWebView
-                            }
+                            transport.webView = newWebView
                             resultMsg.sendToTarget()
+                            // #TV-POPUP: показываем окно поверх основного WebView.
+                            popupWebView = newWebView
+                            newWebView.post {
+                                try { newWebView.requestFocus() } catch (_: Exception) {}
+                            }
                             return true
+                        }
+
+                        override fun onCloseWindow(window: WebView) {
+                            // #TV-POPUP: страница закрыла окно (window.close()) — убираем оверлей.
+                            AppLog.i(TAG, "onCloseWindow: страница закрыла всплывающее окно")
+                            if (window !== webViewRef) {
+                                // post — не уничтожаем WebView внутри его же callback.
+                                window.post { closePopup(window) }
+                            } else {
+                                handleClose()
+                            }
                         }
                     })
 
+                    // #TV-KBD: JS-мост показа клавиатуры при фокусе в поле ввода (до loadUrl).
+                    attachTvNavBridge(this)
                     AppLog.i(TAG, "loadUrl: $startUrl")
                     loadUrl(startUrl)
                     webViewRef = this
@@ -1058,32 +1273,6 @@ fun VkAuthWebViewScreenV2(
             }
         }
 
-        // Top bar — кнопка "Назад".
-        Surface(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(top = 8.dp, start = 8.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-            shadowElevation = 4.dp,
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(
-                    onClick = handleClose,
-                    modifier = Modifier.size(40.dp),
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Назад",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
         // Статус сверху по центру.
         if (statusText.isNotEmpty()) {
             Surface(
@@ -1116,6 +1305,9 @@ fun VkAuthWebViewScreenV2(
         }
 
         // Bottom action bar — Отмена + Офлайн (escape-hatch при зависании WebView).
+        // При открытой клавиатуре панель скрыта, чтобы не отнимать высоту у формы
+        // (кнопка «Клавиатура» остаётся в верхней панели).
+        if (!imeVisible) {
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1133,13 +1325,33 @@ fun VkAuthWebViewScreenV2(
             ) {
                 OutlinedButton(
                     onClick = onCancel,
-                    modifier = Modifier.weight(1f).height(44.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .focusRequester(cancelFocus)
+                        .focusProperties { canFocus = popupWebView == null }
+                        .onFocusChanged { if (it.isFocused) nativeTarget = NativeFocus.CANCEL }
+                        .then(
+                            if (nativeTarget == NativeFocus.CANCEL) {
+                                Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(22.dp))
+                            } else Modifier
+                        ),
                 ) {
                     Text("Отмена", style = MaterialTheme.typography.labelLarge)
                 }
                 OutlinedButton(
                     onClick = handleOffline,
-                    modifier = Modifier.weight(1f).height(44.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                        .focusRequester(offlineFocus)
+                        .focusProperties { canFocus = popupWebView == null }
+                        .onFocusChanged { if (it.isFocused) nativeTarget = NativeFocus.OFFLINE }
+                        .then(
+                            if (nativeTarget == NativeFocus.OFFLINE) {
+                                Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(22.dp))
+                            } else Modifier
+                        ),
                     colors = ButtonDefaults.outlinedButtonColors(
                         contentColor = MaterialTheme.colorScheme.primary,
                     ),
@@ -1151,6 +1363,47 @@ fun VkAuthWebViewScreenV2(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text("Офлайн", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+        }
+
+        // #TV-POPUP (2027-01-02): всплывающее окно WebView (window.open из VK ID)
+        // поверх основного: видно содержимое и можно закрыть кнопкой / пультом Назад.
+        val popup = popupWebView
+        if (popup != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+            ) {
+                key(popup) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { popup },
+                    )
+                }
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 8.dp, end = 8.dp),
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                    shadowElevation = 6.dp,
+                ) {
+                    OutlinedButton(
+                        onClick = { closePopup(popup) },
+                        modifier = Modifier
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                            .focusRequester(popupCloseFocus)
+                            .focusProperties { canFocus = popupWebView != null }
+                            .onFocusChanged { if (it.isFocused) nativeTarget = NativeFocus.POPUP_CLOSE }
+                            .then(
+                                if (nativeTarget == NativeFocus.POPUP_CLOSE) {
+                                    Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(20.dp))
+                                } else Modifier
+                            ),
+                    ) { Text("Закрыть окно") }
                 }
             }
         }

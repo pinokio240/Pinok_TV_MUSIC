@@ -118,6 +118,7 @@ class PinokTvApp : Application() {
 
         AppGraph.init(this)
         com.pinok.tvmusic.data.UiPrefs.init(this)
+        com.pinok.tvmusic.data.BrowserHeaders.init(this)
         com.pinok.tvmusic.data.TrackDownloadManager.init(this)
         PlaybackManager.init(this)
         com.pinok.tvmusic.playback.AudioEffectsEngine.init(this)

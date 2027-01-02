@@ -58,6 +58,17 @@ android {
     }
 }
 
+// Имя установочного пакета: app/build/outputs/apk/<buildType>/Pinok_TV_Music.apk
+androidComponents {
+    onVariants { variant ->
+        variant.outputs.forEach { output ->
+            (output as? com.android.build.api.variant.impl.VariantOutputImpl)
+                ?.outputFileName
+                ?.set("Pinok_TV_Music.apk")
+        }
+    }
+}
+
 dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)

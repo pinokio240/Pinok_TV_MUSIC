@@ -8,6 +8,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebResourceError
@@ -21,6 +22,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -66,6 +69,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -89,6 +94,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.pinok.tvmusic.R
 import re.pinok.SovaApp
 import re.pinok.auth.exchange.AuthErrorKind
 import re.pinok.auth.exchange.AuthDomainsConfig
@@ -126,6 +132,36 @@ import re.pinok.util.AppLog
  */
 @Suppress("DEPRECATION")
 class AuthActivity : ComponentActivity() {
+
+    // #TV-WEB-NAV (2027-01-02): D-pad/OK пульта в WebView-входе VK отправляем в JS
+    // страницы (подсветка + перемещение фокуса + клик). Работает независимо от того,
+    // какой View держит Android-фокус; вне активной страницы (загрузка/ошибка) —
+    // клавиши идут в Compose как обычно.
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // #TV-KBD-REDO (2027-01-02): пока системная клавиатура на экране, пульт отдаётся IME:
+        // стрелки/OK должны доходить до Gboard. Возвращать false сразу нельзя — событие
+        // теряется (не проходит через окно и IME). Пропускаем через штатный super.dispatchKeyEvent,
+        // чтобы WebView/Gboard получили клавишу. Back закрывает только клавиатуру.
+        if (TvWebKeyRouter.keyboardVisible) {
+            TvWebKeyRouter.syncKeyboardVisibility()
+            if (TvWebKeyRouter.keyboardVisible) {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (event.action == KeyEvent.ACTION_UP) {
+                        TvWebKeyRouter.target?.let { hideTvSoftKeyboardForced(it) }
+                        TvWebKeyRouter.resetKeyboardMode()
+                    }
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }
+        if (TvWebKeyRouter.handle(event)) return true
+        val handled = super.dispatchKeyEvent(event)
+        // #TV-NAV-MIXED: фокус на нативной кнопке, стрелка не нашла следующий элемент —
+        // возвращаем фокус в WebView.
+        if (!handled && TvWebKeyRouter.handleUnhandled(event)) return true
+        return handled
+    }
 
     @Suppress("DEPRECATION")
     private val viewModel: AuthViewModel by viewModels {
@@ -210,6 +246,14 @@ class AuthActivity : ComponentActivity() {
         // #TV-LOGIN-WEBVIEW (2027-01-01): запуск из ТВ-кнопки «Войти» — сразу
         // WebView-экран VkAuthWebViewScreenV2 (полный поток PinoK_1), без лендинга.
         val startWebView = authIntent?.getBooleanExtra(EXTRA_START_WEBVIEW, false) ?: false
+        // #TV-AUTH-WINDOW (2027-01-02): вход из ТВ-кнопки «Войти» — отдельное окно-обёртка
+        // (плавающее окно поверх MainActivity с затемнением фона, нативная рамка/шапка),
+        // внутри — тот же живой WebView (VkAuthWebViewScreenV2). Silent-режим и обычный
+        // запуск остаются полноэкранными как раньше.
+        val windowMode = startWebView && !silentMode
+        if (windowMode) {
+            setTheme(R.style.Theme_PinokTv_AuthWindow)
+        }
         val clearStoredWebToken = if (authIntent != null) {
             authIntent.getStringExtra(EXTRA_AUTH_REASON) == "logout" || startWebView
         } else {
@@ -219,7 +263,37 @@ class AuthActivity : ComponentActivity() {
             AppLog.i(TAG, "onCreate — reason=logout: web_token localStorage будет очищен в WebView-шаге 1")
         }
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        if (windowMode) {
+            // #TV-AUTH-WINDOW (2027-01-02): размер окна по реальным границам экрана
+            // (currentWindowMetrics, а не displayMetrics — те на этапе onCreate дают
+            // уменьшенные/портретные значения → окно было узким). Почти весь экран 96%×94%.
+            try {
+                val bounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    windowManager.currentWindowMetrics.bounds
+                } else {
+                    val dm = resources.displayMetrics
+                    android.graphics.Rect(0, 0, dm.widthPixels, dm.heightPixels)
+                }
+                val winW = (bounds.width() * 0.96f).toInt()
+                val winH = (bounds.height() * 0.94f).toInt()
+                fun applyWindowSize() {
+                    try {
+                        window.setLayout(winW, winH)
+                        window.setGravity(android.view.Gravity.CENTER)
+                        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                        window.setDimAmount(0.65f)
+                    } catch (_: Exception) {}
+                }
+                applyWindowSize()
+                // Повторно применяем после создания decor/content — Compose может сбросить LayoutParams.
+                window.decorView.post { applyWindowSize() }
+                AppLog.i(TAG, "#TV-AUTH-WINDOW: окно ${winW}x${winH} (bounds ${bounds.width()}x${bounds.height()})")
+            } catch (e: Exception) {
+                AppLog.w(TAG, "#TV-AUTH-WINDOW: window setup failed: ${e.message}")
+            }
+        } else {
+            enableEdgeToEdge()
+        }
         AppLog.i(TAG, "onCreate — WebView m.vk.ru (primary) + Direct Auth (deep fallback)")
         // #P2-8: VkAuthWebViewFactoryState.reset() удалён вместе с мёртвым V1.
 
@@ -295,55 +369,96 @@ class AuthActivity : ComponentActivity() {
                 val snapLocal = snap
                 // #LOG-FAB-DEFAULT-OFF (14.09): фолбэк до загрузки snap — false.
                 val showLogFab = if (snapLocal != null) snapLocal.showLogFab else false
-                Box(modifier = Modifier.fillMaxSize()) {
-                    Surface(modifier = Modifier.fillMaxSize()) {
-                        AuthScreen(
-                            viewModel = viewModel,
-                            silentMode = silentMode,
-                            // #TV-LOGIN-WEBVIEW: кнопка «Войти» из ТВ — старт сразу с WebView (VkAuthWebViewScreenV2).
-                            startWebView = startWebView,
-                            // #AUTH2: кнопка «Войти в аккаунт 2» → запуск AuthV2Activity
-                            // (WebView-флоу по образцу vk-lite). Только если включена.
-                            onStartAuthV2 = launchAuthV2,
-                            // Fix #370 #LOGOUT-WEBTOKEN-CLEAR: запуск после logout —
-                            // WebView-шаг 1 очистит старые web_token-ключи.
-                            clearStoredWebToken = clearStoredWebToken,
-                            onSuccess = {
-                                AppLog.i(TAG, "Auth success — finishing with RESULT_OK")
-                                PendingAuthResult.clear()
-                                setResult(RESULT_OK)
-                                finish()
-                            },
-                            onCancel = {
-                                AppLog.i(TAG, "Auth cancelled")
-                                PendingAuthResult.clear()
-                                setResult(RESULT_CANCELED)
-                                finish()
-                            },
-                            onOfflineMode = {
-                                // #34: Пользователь выбрал «Офлайн-режим» — завершаем
-                                // AuthActivity с кастомным результатом. MainActivity
-                                // покажет OfflineManagerScreen в guest-режиме (без токена).
-                                AppLog.i(TAG, "Offline mode requested — finishing with RESULT_OFFLINE_MODE")
-                                PendingAuthResult.clear()
-                                setResult(RESULT_OFFLINE_MODE)
-                                finish()
-                            },
-                            onLaunchWebView = {
-                                AppLog.i(TAG, "Launching OAuth WebView (vk.com web client_id=6287487)")
-                                oauthWebViewLauncher.launch(
-                                    Intent(this@AuthActivity, OAuthWebViewActivity::class.java)
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .then(
+                            if (windowMode) Modifier.clip(RoundedCornerShape(24.dp))
+                            else Modifier
+                        ),
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        shape = if (windowMode) RoundedCornerShape(24.dp) else RectangleShape,
+                        color = MaterialTheme.colorScheme.background,
+                        border = if (windowMode) {
+                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        } else null,
+                    ) {
+                        Column(modifier = Modifier.fillMaxSize()) {
+                            // #TV-AUTH-WINDOW: нативная шапка окна-обёртки (рамка + подсказка пульта).
+                            if (windowMode) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .padding(horizontal = 20.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "Вход в VK",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    Spacer(Modifier.weight(1f))
+                                    Text(
+                                        text = "Стрелки — по форме и кнопкам · OK — нажать · Назад — закрыть окно",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                    )
+                                }
+                            }
+                            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                AuthScreen(
+                                    viewModel = viewModel,
+                                    silentMode = silentMode,
+                                    // #TV-LOGIN-WEBVIEW: кнопка «Войти» из ТВ — старт сразу с WebView (VkAuthWebViewScreenV2).
+                                    startWebView = startWebView,
+                                    // #AUTH2: кнопка «Войти в аккаунт 2» → запуск AuthV2Activity
+                                    // (WebView-флоу по образцу vk-lite). Только если включена.
+                                    onStartAuthV2 = launchAuthV2,
+                                    // Fix #370 #LOGOUT-WEBTOKEN-CLEAR: запуск после logout —
+                                    // WebView-шаг 1 очистит старые web_token-ключи.
+                                    clearStoredWebToken = clearStoredWebToken,
+                                    onSuccess = {
+                                        AppLog.i(TAG, "Auth success — finishing with RESULT_OK")
+                                        PendingAuthResult.clear()
+                                        setResult(RESULT_OK)
+                                        finish()
+                                    },
+                                    onCancel = {
+                                        AppLog.i(TAG, "Auth cancelled")
+                                        PendingAuthResult.clear()
+                                        setResult(RESULT_CANCELED)
+                                        finish()
+                                    },
+                                    onOfflineMode = {
+                                        // #34: Пользователь выбрал «Офлайн-режим» — завершаем
+                                        // AuthActivity с кастомным результатом. MainActivity
+                                        // покажет OfflineManagerScreen в guest-режиме (без токена).
+                                        AppLog.i(TAG, "Offline mode requested — finishing with RESULT_OFFLINE_MODE")
+                                        PendingAuthResult.clear()
+                                        setResult(RESULT_OFFLINE_MODE)
+                                        finish()
+                                    },
+                                    onLaunchWebView = {
+                                        AppLog.i(TAG, "Launching OAuth WebView (vk.com web client_id=6287487)")
+                                        oauthWebViewLauncher.launch(
+                                            Intent(this@AuthActivity, OAuthWebViewActivity::class.java)
+                                        )
+                                    },
+                                    // Fix #187/#190: запуск внешнего браузера (Chrome/Яндекс) для OAuth.
+                                    // Fix #190: redirect_uri=blank.html (sova2://oauth НЕ работает с
+                                    // client_id=6287487). После входа юзер копирует URL из адресной
+                                    // строки браузера и вставляет в поле на LandingScreen.
+                                    onLaunchExternalBrowser = {
+                                        AppLog.i(TAG, "Launching external browser for OAuth (blank.html redirect, Fix #190)")
+                                        re.pinok.auth.exchange.ExternalBrowserLauncher.launch(this@AuthActivity)
+                                    },
                                 )
-                            },
-                            // Fix #187/#190: запуск внешнего браузера (Chrome/Яндекс) для OAuth.
-                            // Fix #190: redirect_uri=blank.html (sova2://oauth НЕ работает с
-                            // client_id=6287487). После входа юзер копирует URL из адресной
-                            // строки браузера и вставляет в поле на LandingScreen.
-                            onLaunchExternalBrowser = {
-                                AppLog.i(TAG, "Launching external browser for OAuth (blank.html redirect, Fix #190)")
-                                re.pinok.auth.exchange.ExternalBrowserLauncher.launch(this@AuthActivity)
-                            },
-                        )
+                            }
+                        }
                     }
                     // Floating log button — управляется настройкой showLogFab.
                     if (showLogFab) {
@@ -831,11 +946,15 @@ private fun AuthScreen(
                     viewModel.submitWebToken(remixsid, webView)
                 },
                 onBack = {
-                    phase = AuthPhase.LANDING
+                    // #TV-LOGIN-WEBVIEW (2027-01-01): на ТВ стрелка «Назад» (и «Отмена»)
+                    // возвращает в интерфейс приложения (finish AuthActivity), а не на
+                    // старую форму входа PinoK (LandingScreen).
+                    viewModel.cancel()
+                    if (startWebView) onCancel() else phase = AuthPhase.LANDING
                 },
                 onCancel = {
                     viewModel.cancel()
-                    phase = AuthPhase.LANDING
+                    if (startWebView) onCancel() else phase = AuthPhase.LANDING
                 },
                 onOfflineMode = onOfflineMode,
                 onSilentTokenExchanged = { accessToken, userId ->

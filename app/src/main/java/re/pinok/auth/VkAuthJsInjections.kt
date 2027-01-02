@@ -72,6 +72,225 @@ internal const val VK_2FA_CURSOR_FIX_JS = """
 """
 
 /**
+ * #TV-WEB-NAV (2027-01-02): навигация с пульта (D-pad) внутри WebView.
+ *
+ * На Android TV / эмуляторе стрелки пульта не двигают фокус по HTML-странице
+ * (WebView не имеет собственной spatial-navigation с подсветкой). Инжектим
+ * обработчик: собираем все видимые интерактивные элементы (a[href], button,
+ * input, select, textarea, [role=button], [tabindex]), запоминаем текущий,
+ * подсвечиваем жёлтой рамкой (outline/box-shadow), по стрелкам ищем ближайший
+ * элемент в нужном направлении (геометрически), по OK/Enter — кликаем
+ * (для input — фокус + нативный показ клавиатуры через ValueCallback).
+ *
+ * Вызывается из нативного key-router: window.__tvNavMove('up'|'down'|'left'|'right')
+ * и window.__tvNavClick(). IIFE с флагом window.__tvNav — безопасно инжектить
+ * повторно в onPageStarted + onPageFinished.
+ */
+internal const val VK_TV_DPAD_JS = """
+(function() {
+    if (window.__tvNavMove) return;
+    var CUR = null;
+    var SEL = 'a[href], button, input:not([type="hidden"]), select, textarea, [role="button"], [role="link"], [role="tab"], [role="checkbox"], [role="radio"], [contenteditable="true"], [tabindex]';
+
+    function ensureStyle() {
+        try {
+            if (document.getElementById('tv-nav-style')) return;
+            var s = document.createElement('style');
+            s.id = 'tv-nav-style';
+            s.textContent = '.tv-nav-focused{outline:4px solid #ffcc00 !important;outline-offset:2px !important;box-shadow:0 0 0 5px rgba(255,204,0,0.45) !important;border-radius:4px !important;}';
+            (document.head || document.documentElement).appendChild(s);
+        } catch(e) {}
+    }
+    function visible(el) {
+        try {
+            if (!el || !el.isConnected) return false;
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+            if (el.getAttribute('tabindex') === '-1') return false;
+            var cs = window.getComputedStyle(el);
+            if (!cs || cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') return false;
+            var r = el.getBoundingClientRect();
+            if (r.width < 2 || r.height < 2) return false;
+            return true;
+        } catch(e) { return false; }
+    }
+    function collect() {
+        var out = [];
+        try {
+            var all = document.querySelectorAll(SEL);
+            for (var i = 0; i < all.length; i++) {
+                var el = all[i];
+                if (el.tagName === 'INPUT' && el.type === 'hidden') continue;
+                if (el.getAttribute('tabindex') === '-1') continue;
+                if (!visible(el)) continue;
+                out.push(el);
+            }
+            // #TV-NAV-TABS (2027-01-02): вкладки/переключатели без role/tabindex (VK Phone/Email и т.п.) —
+            // кликабельные div/span с cursor:pointer и коротким текстом.
+            var extra = document.querySelectorAll('div, span, li, label, p');
+            for (var k = 0; k < extra.length; k++) {
+                var ee = extra[k];
+                if (out.indexOf(ee) >= 0) continue;
+                if (!visible(ee)) continue;
+                try {
+                    var ecs = window.getComputedStyle(ee);
+                    if (!ecs || ecs.cursor !== 'pointer') continue;
+                } catch(e2) { continue; }
+                var etxt = (ee.textContent || '').trim();
+                if (!etxt || etxt.length > 40) continue;
+                if (ee.children.length > 3) continue;
+                var hasInner = false;
+                for (var j = 0; j < out.length; j++) {
+                    if (ee.contains(out[j]) && out[j] !== ee) { hasInner = true; break; }
+                }
+                if (hasInner) continue;
+                out.push(ee);
+            }
+        } catch(e) {}
+        return out;
+    }
+    function setCur(el) {
+        try { if (CUR && CUR.classList) CUR.classList.remove('tv-nav-focused'); } catch(e) {}
+        CUR = el;
+        if (el) {
+            try { el.classList.add('tv-nav-focused'); } catch(e) {}
+            try { el.focus({preventScroll:true}); } catch(e) { try { el.focus(); } catch(_) {} }
+            try { el.scrollIntoView({block:'center', inline:'nearest'}); } catch(e) { try { el.scrollIntoView(); } catch(_) {} }
+            // #TV-KBD: сообщаем нативной части, что фокус попал в поле ввода (или ушёл с него),
+            // чтобы она показала/скрыла системную клавиатуру (включая стартовый автофокус).
+            try {
+                if (window.TvNavBridge && window.TvNavBridge.onFocusChanged) {
+                    window.TvNavBridge.onFocusChanged(isEditable(el));
+                }
+            } catch(e) {}
+        }
+    }
+    function isEditable(el) {
+        try {
+            if (!el) return false;
+            if (el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') return true;
+            if (el.tagName === 'INPUT') {
+                var t = (el.type || 'text').toLowerCase();
+                return t !== 'button' && t !== 'submit' && t !== 'reset' && t !== 'checkbox' && t !== 'radio' && t !== 'file' && t !== 'image' && t !== 'hidden';
+            }
+            return !!el.isContentEditable;
+        } catch(e) { return false; }
+    }
+    function pickDefault(items) {
+        for (var i = 0; i < items.length; i++) {
+            var el = items[i];
+            if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') return el;
+        }
+        return items[0] || null;
+    }
+    function curItem(items) {
+        if (CUR && items.indexOf(CUR) >= 0) return CUR;
+        return pickDefault(items);
+    }
+    window.__tvNavFocusedInput = function() {
+        try { return isEditable(CUR) ? '1' : '0'; } catch(e) { return '0'; }
+    };
+    // #TV-KBD-CONN: координаты центра активного поля ввода в CSS-пикселях
+    // ("x,y,innerWidth,innerHeight") — для синтетического нативного тапа, чтобы
+    // Chromium создал InputConnection (JS focus() сам его не создаёт).
+    window.__tvNavFocusedRect = function() {
+        try {
+            var el = (CUR && isEditable(CUR)) ? CUR : document.activeElement;
+            if (!el || !isEditable(el)) return 'null';
+            var r = el.getBoundingClientRect();
+            if (!r || r.width < 2 || r.height < 2) return 'null';
+            var cw = window.innerWidth || document.documentElement.clientWidth || 0;
+            var ch = window.innerHeight || document.documentElement.clientHeight || 0;
+            var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+            // #TV-KBD-CONN: поле должно быть реально кликабельно в этой точке
+            // (не перекрыто всплывающим окном/оверлеем) — иначе тап попадёт не туда.
+            var top = document.elementFromPoint(cx, cy);
+            if (!top) return 'null';
+            if (!(top === el || el.contains(top))) return 'null';
+            return cx + ',' + cy + ',' + cw + ',' + ch;
+        } catch(e) { return 'null'; }
+    };
+    // Прокрутить текущий элемент в центр видимой области (после изменения размера окна/клавиатуры).
+    window.__tvNavEnsureVisible = function() {
+        try {
+            if (CUR && visible(CUR)) {
+                CUR.scrollIntoView({block:'center', inline:'nearest'});
+                return 'ok';
+            }
+        } catch(e) {}
+        return 'none';
+    };
+    // Сфокусировать текущее поле ввода (или первое найденное) — для кнопки «Клавиатура».
+    window.__tvNavFocusInput = function() {
+        try {
+            if (isEditable(CUR)) { CUR.focus(); return '1'; }
+            var items = collect();
+            for (var i = 0; i < items.length; i++) {
+                if (isEditable(items[i])) { setCur(items[i]); items[i].focus(); return '1'; }
+            }
+        } catch(e) {}
+        return '0';
+    };
+    window.__tvNavMove = function(dir) {
+        ensureStyle();
+        var items = collect();
+        if (!items.length) return 'none';
+        var cur = curItem(items);
+        if (!cur) { setCur(items[0]); return isEditable(items[0]) ? 'input' : 'ok'; }
+        if (items.indexOf(CUR) < 0) setCur(cur);
+        var cr = cur.getBoundingClientRect();
+        var cx = cr.left + cr.width / 2, cy = cr.top + cr.height / 2;
+        var best = null, bestScore = 1e18;
+        for (var i = 0; i < items.length; i++) {
+            var el = items[i];
+            if (el === cur) continue;
+            var r = el.getBoundingClientRect();
+            var ex = r.left + r.width / 2, ey = r.top + r.height / 2;
+            var dx = ex - cx, dy = ey - cy;
+            var primary, secondary;
+            if (dir === 'up') { if (dy >= -4) continue; primary = -dy; secondary = Math.abs(dx); }
+            else if (dir === 'down') { if (dy <= 4) continue; primary = dy; secondary = Math.abs(dx); }
+            else if (dir === 'left') { if (dx >= -4) continue; primary = -dx; secondary = Math.abs(dy); }
+            else { if (dx <= 4) continue; primary = dx; secondary = Math.abs(dy); }
+            var score = primary + secondary * 3;
+            if (score < bestScore) { bestScore = score; best = el; }
+        }
+        if (best) { setCur(best); return isEditable(best) ? 'input' : 'ok'; }
+        return 'edge';
+    };
+    window.__tvNavClick = function() {
+        ensureStyle();
+        var items = collect();
+        if (!items.length) return 'none';
+        var cur = curItem(items);
+        if (!cur) { setCur(items[0]); return 'ok'; }
+        setCur(cur);
+        try {
+            if (isEditable(cur)) {
+                cur.focus();
+                cur.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
+                return 'input';
+            }
+            cur.click();
+            return 'click';
+        } catch(e) { return 'error'; }
+    };
+    // Начальная подсветка первого поля/кнопки после рендера.
+    setTimeout(function() {
+        try { var items = collect(); if (items.length && !CUR) setCur(pickDefault(items)); } catch(e) {}
+    }, 600);
+    // SPA VK может перерисовать DOM — если подсвеченный элемент исчез или ещё не выбран, выбираем первый.
+    setInterval(function() {
+        try {
+            if (!CUR || !visible(CUR)) {
+                var items = collect();
+                if (items.length) setCur(pickDefault(items));
+            }
+        } catch(e) {}
+    }, 1000);
+})();
+"""
+
+/**
  * #74: JS-инъекция для скрытия рекламы на странице ВК.
  *
  * Блокирует CSS-классы рекламы в m.vk.ru ленте (после успешного входа,

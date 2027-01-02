@@ -34,8 +34,9 @@ import com.pinok.tvmusic.ui.tvClickable
 const val KB_MODE_RU = 0
 const val KB_MODE_EN = 1
 const val KB_MODE_NUM = 2
+const val KB_MODE_SYM = 3
 
-fun kbRows(mode: Int): List<List<String>> = when (mode) {
+fun kbRows(mode: Int, allowSymbols: Boolean = false): List<List<String>> = when (mode) {
     KB_MODE_RU -> listOf(
         listOf("А", "Б", "В", "Г", "Д", "Е", "Ё", "Ж", "З", "И", "Й", "К"),
         listOf("Л", "М", "Н", "О", "П", "Р", "С", "Т", "У", "Ф", "Х", "Ц"),
@@ -46,9 +47,16 @@ fun kbRows(mode: Int): List<List<String>> = when (mode) {
         listOf("M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X"),
         listOf("Y", "Z", "␣", "Рус", "123"),
     )
+    // #BROWSER-HEADERS: режим символов (для значений заголовков Sec-CH-UA и т.п.):
+    // кавычки, точка с запятой, равно, двоеточие, запятая и др.
+    KB_MODE_SYM -> listOf(
+        listOf("\"", ";", "=", ":", ",", "-", ".", "_", "/", "?", "&", "+"),
+        listOf("'", "(", ")", "*", "\\", "@", "#", "%", "!", "␣", "Рус", "Eng"),
+    )
     else -> listOf(
         listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "."),
-        listOf("Рус", "Eng", "␣"),
+        if (allowSymbols) listOf("Рус", "Eng", "␣", "123", "Сим")
+        else listOf("Рус", "Eng", "␣"),
     )
 }
 
@@ -64,10 +72,11 @@ fun TvKeyboard(
     focusRequester: FocusRequester? = null,
     onFirstFocused: (() -> Unit)? = null,
     keyHeight: Dp = 34.dp,
+    allowSymbols: Boolean = false,
 ) {
     var mode by remember { mutableStateOf(KB_MODE_RU) }
     var firstFocused by remember { mutableStateOf(false) }
-    val rows = kbRows(mode)
+    val rows = kbRows(mode, allowSymbols)
 
     // Первичный фокус на первую клавишу (с повторами — окно/раскладка может
     // быть ещё не готовы сразу после появления клавиатуры).
@@ -95,11 +104,12 @@ fun TvKeyboard(
             ) {
                 row.forEachIndexed { colIndex, key ->
                     val isFirst = rowIndex == 0 && colIndex == 0
-                    val isModeKey = key == "Рус" || key == "Eng" || key == "123"
+                    val isModeKey = key == "Рус" || key == "Eng" || key == "123" || key == "Сим"
                     val activeMode = isModeKey && (
                         (key == "Рус" && mode == KB_MODE_RU) ||
                             (key == "Eng" && mode == KB_MODE_EN) ||
-                            (key == "123" && mode == KB_MODE_NUM)
+                            (key == "123" && mode == KB_MODE_NUM) ||
+                            (key == "Сим" && mode == KB_MODE_SYM)
                         )
                     var highlighted by remember { mutableStateOf(false) }
                     val shape = RoundedCornerShape(8.dp)
@@ -127,6 +137,7 @@ fun TvKeyboard(
                                     "Рус" -> mode = KB_MODE_RU
                                     "Eng" -> mode = KB_MODE_EN
                                     "123" -> mode = KB_MODE_NUM
+                                    "Сим" -> mode = KB_MODE_SYM
                                     else -> onKey(key)
                                 }
                             }

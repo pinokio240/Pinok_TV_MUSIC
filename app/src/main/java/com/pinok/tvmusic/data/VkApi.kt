@@ -125,9 +125,22 @@ class VkApi(private val store: VkSessionStore) {
             .header("User-Agent", browserUa)
             .header("Accept", "*/*")
         if (web) {
+            // #BROWSER-HEADERS: браузерные заголовки web-шлюза (как в PinoK_1, VKApiClient).
+            // Значения — из «Настройки → Заголовки браузера» (по умолчанию Chrome 156):
+            // VK WAF проверяет их наличие, без них часть методов отвечает err=3 «Unknown method».
+            val bh = BrowserHeaders.values()
             builder.header("Origin", "https://vk.ru")
                 .header("Referer", "https://vk.ru/")
                 .header("Accept-Language", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7")
+                .header("Sec-Fetch-Site", "same-site")
+                .header("Sec-Fetch-Mode", "cors")
+                .header("Sec-Fetch-Dest", "empty")
+                .header("Sec-CH-UA", bh.secChUa)
+                .header("Sec-CH-UA-Mobile", bh.secChUaMobile)
+                .header("Sec-CH-UA-Platform", bh.secChUaPlatform)
+                .header("Sec-GPC", bh.secGpc)
+                .header("DNT", "1")
+                .header("Priority", bh.priority)
         }
         client.newCall(builder.build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()

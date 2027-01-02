@@ -2,8 +2,6 @@ package com.pinok.tvmusic.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,13 +34,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
 import com.pinok.tvmusic.BuildConfig
 import com.pinok.tvmusic.data.AppGraph
+import com.pinok.tvmusic.data.BrowserHeaders
 import com.pinok.tvmusic.data.EqualizerPreset
 import com.pinok.tvmusic.data.SettingsBackup
+import com.pinok.tvmusic.data.SettingsBackupFiles
 import com.pinok.tvmusic.data.UiPrefs
 import com.pinok.tvmusic.data.VkSession
 import com.pinok.tvmusic.playback.AudioEffectsEngine
 import com.pinok.tvmusic.playback.PlaybackManager
 import com.pinok.tvmusic.ui.FocusBridge
+import com.pinok.tvmusic.ui.components.TvKeyboard
 import com.pinok.tvmusic.ui.theme.*
 import com.pinok.tvmusic.ui.tvClickable
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +79,7 @@ fun SettingsScreen(
     val dialogFr = remember { FocusRequester() }
     val eqFirstFr = remember { FocusRequester() }
     val langFirstFr = remember { FocusRequester() }
+    val importFirstFr = remember { FocusRequester() }
 
     var sleepDialog by remember { mutableStateOf(false) }
     var eqDialog by remember { mutableStateOf(false) }
@@ -87,6 +89,16 @@ fun SettingsScreen(
     var message by remember { mutableStateOf<String?>(null) }
     var messageOk by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
+    // #BACKUP-FILES: список найденных бэкапов для диалога импорта (null — диалог закрыт).
+    var importCandidates by remember { mutableStateOf<List<SettingsBackupFiles.Candidate>?>(null) }
+
+    // #BROWSER-HEADERS: диалог «Заголовки браузера» (перенос вкладки "headers" из PinoK_1).
+    // headersEditKey == null — список 5 полей; иначе — редактирование выбранного поля.
+    var headersDialog by remember { mutableStateOf(false) }
+    var headersEditKey by remember { mutableStateOf<String?>(null) }
+    var headersEditValue by remember { mutableStateOf("") }
+    val headersFirstFr = remember { FocusRequester() }
+    val headersKbFr = remember { FocusRequester() }
 
     // Звуковой профиль (как в PixelMusic-TV: Bass Boost + пресеты).
     var bassOn by remember { mutableStateOf(AudioEffectsEngine.isBassBoostSavedEnabled()) }
@@ -95,12 +107,15 @@ fun SettingsScreen(
         mutableStateOf(AudioEffectsEngine.getSavedPresetName()?.takeIf { it.isNotBlank() })
     }
 
-    val anyDialog = sleepDialog || eqDialog || languageDialog
+    val importOpen = importCandidates != null
+    val anyDialog = sleepDialog || eqDialog || languageDialog || importOpen || headersDialog
     BackHandler(enabled = anyDialog) {
         when {
+            headersDialog -> if (headersEditKey != null) headersEditKey = null else headersDialog = false
             sleepDialog -> sleepDialog = false
             eqDialog -> eqDialog = false
             languageDialog -> languageDialog = false
+            importOpen -> importCandidates = null
         }
     }
 
@@ -114,14 +129,17 @@ fun SettingsScreen(
         }
     }
 
-    LaunchedEffect(sleepDialog, eqDialog, languageDialog) {
+    LaunchedEffect(sleepDialog, eqDialog, languageDialog, importOpen, headersDialog) {
         if (anyDialog) {
+            // Диалог «Заголовки браузера» управляет фокусом сам (список полей / TvKeyboard).
+            if (headersDialog) return@LaunchedEffect
             delay(120)
             repeat(15) {
                 val fr = when {
                     sleepDialog -> dialogFr
                     eqDialog -> eqFirstFr
                     languageDialog -> langFirstFr
+                    importOpen -> importFirstFr
                     else -> null
                 }
                 if (fr != null) runCatching { fr.requestFocus() }
@@ -130,6 +148,17 @@ fun SettingsScreen(
         } else {
             repeat(10) {
                 runCatching { firstFr.requestFocus() }
+                delay(100)
+            }
+        }
+    }
+    // #BROWSER-HEADERS: фокус в списке полей диалога (при редактировании фокусом
+    // управляет сам TvKeyboard через headersKbFr).
+    LaunchedEffect(headersDialog, headersEditKey) {
+        if (headersDialog && headersEditKey == null) {
+            delay(120)
+            repeat(15) {
+                runCatching { headersFirstFr.requestFocus() }
                 delay(100)
             }
         }
@@ -152,60 +181,237 @@ fun SettingsScreen(
         Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
     }
 
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument(SettingsBackup.MIME_JSON),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+    // #BACKUP-FILES: экспорт/импорт БЕЗ SAF-пикера. На Android TV системного
+    // выбора файлов (DocumentsUI) нет — запросы CREATE_DOCUMENT/OPEN_DOCUMENT
+    // уходят в заглушку frameworkpackagestubs и сразу возвращают null. Поэтому:
+    // экспорт пишет файл прямо в Download/PinokTV (или в папку приложения),
+    // импорт сам ищет *.json там и даёт выбрать из списка.
+    val doExport = {
+        if (!busy) {
             busy = true
-            val res = try {
-                withContext(Dispatchers.IO) {
-                    val exported = SettingsBackup.export(
-                        context = context,
-                        store = AppGraph.store,
-                        appVersion = "${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})",
-                    )
-                    context.contentResolver.openOutputStream(uri, "wt")?.use { out ->
-                        out.write(exported.json.toByteArray(Charsets.UTF_8))
-                        out.flush()
-                    } ?: error("нет доступа к файлу")
-                    "Экспортировано: настроек ${exported.settingsCount}, сессия ${exported.sessionCount}, cookies ${exported.cookiesCount}"
+            scope.launch {
+                val res = try {
+                    withContext(Dispatchers.IO) {
+                        val exported = SettingsBackup.export(
+                            context = context,
+                            store = AppGraph.store,
+                            appVersion = "${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})",
+                        )
+                        val name = "pinok_tv_music_" +
+                            SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) + ".json"
+                        val outcome = SettingsBackupFiles.export(context.applicationContext, exported.json, name)
+                        if (outcome.ok) {
+                            "Экспортировано: настроек ${exported.settingsCount}, сессия ${exported.sessionCount}, cookies ${exported.cookiesCount}\nФайл: ${outcome.location}"
+                        } else {
+                            "Экспорт не удался: ${outcome.error ?: "неизвестная ошибка"}"
+                        }
+                    }
+                } catch (t: Throwable) {
+                    "Экспорт не удался: ${t.message ?: t.javaClass.simpleName}"
                 }
-            } catch (t: Throwable) {
-                "Экспорт не удался: ${t.message ?: t.javaClass.simpleName}"
+                busy = false
+                show(res, res.startsWith("Экспортировано"))
             }
-            busy = false
-            show(res, res.startsWith("Экспортировано"))
         }
     }
 
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
+    val startImport: (SettingsBackupFiles.Candidate) -> Unit = { cand ->
+        if (!busy) {
             busy = true
-            showImportProgress("Импорт: читаем файл…")
-            val text = try {
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openInputStream(uri)
-                        ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            scope.launch {
+                showImportProgress("Импорт: читаем файл…")
+                val text = try {
+                    withContext(Dispatchers.IO) {
+                        SettingsBackupFiles.readText(context.applicationContext, cand)
+                    }
+                } catch (t: Throwable) {
+                    null
                 }
-            } catch (t: Throwable) {
-                null
-            }
-            if (text.isNullOrBlank()) {
+                if (text.isNullOrBlank()) {
+                    busy = false
+                    show("Не удалось прочитать файл", false)
+                    return@launch
+                }
+                // Ход восстановления: тост на каждом шаге (настройки → cookies → сессия).
+                val result = SettingsBackup.import(context, AppGraph.store, text) { step ->
+                    showImportProgress("Импорт: $step")
+                }
                 busy = false
-                show("Не удалось прочитать файл", false)
-                return@launch
+                show(result.message, result.ok)
             }
-            // Ход восстановления: тост на каждом шаге (настройки → cookies → сессия).
-            val result = SettingsBackup.import(context, AppGraph.store, text) { step ->
-                showImportProgress("Импорт: $step")
-            }
-            busy = false
-            show(result.message, result.ok)
         }
+    }
+
+    val scanAndShowImport: () -> Unit = {
+        if (!busy) {
+            busy = true
+            scope.launch {
+                val list = try {
+                    withContext(Dispatchers.IO) {
+                        SettingsBackupFiles.findBackups(context.applicationContext)
+                    }
+                } catch (t: Throwable) {
+                    emptyList()
+                }
+                busy = false
+                if (list.isEmpty()) {
+                    show(
+                        "Резервные копии не найдены. Сохраните экспорт в «${SettingsBackupFiles.FOLDER_DISPLAY}» " +
+                            "или положите файл .json в папку приложения",
+                        false,
+                    )
+                } else {
+                    importCandidates = list
+                }
+            }
+        }
+    }
+
+    // ─── Диалог «Заголовки браузера» (перенос вкладки "headers" из PinoK_1) ───
+    if (headersDialog) {
+        Box(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.75f)).padding(14.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier
+                    .width(760.dp)
+                    .fillMaxHeight(0.94f)
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(SurfaceDark)
+                    .padding(16.dp),
+            ) {
+                Text("Заголовки браузера", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                val editKey = headersEditKey
+                if (editKey == null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Browser headers для web.api.vk.ru (audio.* методы). VK WAF проверяет их наличие. " +
+                            "Defaults — Chrome 156. Меняйте, если VK обновил требования (например Chrome 157).",
+                        color = TextSecondary,
+                        fontSize = 12.sp,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                        BrowserHeaders.FIELDS.forEachIndexed { index, field ->
+                            HeaderFieldOption(
+                                label = field.label,
+                                value = BrowserHeaders.get(context, field.key),
+                                focusRequester = if (index == 0) headersFirstFr else null,
+                            ) {
+                                headersEditKey = field.key
+                                headersEditValue = BrowserHeaders.get(context, field.key)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DialogButton("Сбросить к defaults", primary = true) {
+                            BrowserHeaders.reset(context)
+                            show("Заголовки браузера сброшены к defaults", true)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        DialogButton("Закрыть") { headersDialog = false }
+                    }
+                } else {
+                    val field = BrowserHeaders.FIELDS.firstOrNull { it.key == editKey }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        field?.label ?: editKey,
+                        color = Accent,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(SurfaceDark2)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            headersEditValue.ifEmpty { " " },
+                            color = TextPrimary,
+                            fontSize = 14.sp,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        DialogButton("⌫ Стереть") {
+                            if (headersEditValue.isNotEmpty()) headersEditValue = headersEditValue.dropLast(1)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        DialogButton("Готово", primary = true) {
+                            BrowserHeaders.set(context, editKey, headersEditValue)
+                            headersEditKey = null
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        DialogButton("Отмена") { headersEditKey = null }
+                        Spacer(Modifier.weight(1f))
+                        Text("${headersEditValue.length}", color = TextSecondary, fontSize = 11.sp)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    TvKeyboard(
+                        onKey = { key ->
+                            when (key) {
+                                "␣" -> if (headersEditValue.length < 400) headersEditValue += " "
+                                else -> if (headersEditValue.length < 400) headersEditValue += key
+                            }
+                        },
+                        focusRequester = headersKbFr,
+                        keyHeight = 32.dp,
+                        allowSymbols = true,
+                    )
+                }
+            }
+        }
+        return
+    }
+
+    // ─── Диалог «Импорт настроек» — выбор найденного файла ───────
+    if (importCandidates != null) {
+        val list = importCandidates.orEmpty()
+        Box(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.7f)).padding(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(
+                Modifier
+                    .width(640.dp)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(SurfaceDark)
+                    .padding(16.dp),
+            ) {
+                Text("Импорт настроек", color = TextPrimary, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Найдены резервные копии. Выберите файл для импорта:",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    list.forEachIndexed { index, cand ->
+                        BackupOption(
+                            cand = cand,
+                            focusRequester = if (index == 0) importFirstFr else null,
+                        ) {
+                            importCandidates = null
+                            startImport(cand)
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    DialogButton("Закрыть") { importCandidates = null }
+                }
+            }
+        }
+        return
     }
 
     // ─── Диалог «Таймер сна» ─────────────────────────────────────
@@ -476,37 +682,34 @@ fun SettingsScreen(
                 onClick = { PlaybackManager.cycleSpeed() },
             )
 
+            // ─── Заголовки браузера ──────────────────────────────
+            SectionHeader("Заголовки браузера")
+            SettingCard(
+                icon = Icons.Rounded.Http,
+                title = "Заголовки браузера",
+                subtitle = "Sec-CH-UA: ${BrowserHeaders.values(context).secChUa}",
+                trailingText = "Настроить ▸",
+                onClick = {
+                    headersEditKey = null
+                    headersDialog = true
+                },
+            )
+
             // ─── Данные ──────────────────────────────────────────
             SectionHeader("Данные")
             SettingCard(
                 icon = Icons.Rounded.Upload,
                 title = "Экспорт настроек",
-                subtitle = "Сохранить настройки и сессию в файл (формат PinoK)",
+                subtitle = "Сохранить настройки и сессию в «${SettingsBackupFiles.FOLDER_DISPLAY}» (формат PinoK)",
                 trailingText = "Экспорт ▸",
-                onClick = {
-                    if (busy) return@SettingCard
-                    val name = "pinok_tv_music_" +
-                        SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) + ".json"
-                    try {
-                        exportLauncher.launch(name)
-                    } catch (t: Throwable) {
-                        show("Не удалось открыть выбор файла: ${t.javaClass.simpleName}", false)
-                    }
-                },
+                onClick = { doExport() },
             )
             SettingCard(
                 icon = Icons.Rounded.Download,
                 title = "Импорт настроек",
-                subtitle = "Загрузить настройки и сессию из файла",
+                subtitle = "Найти файлы настроек в «${SettingsBackupFiles.FOLDER_DISPLAY}» и выбрать из списка",
                 trailingText = "Импорт ▸",
-                onClick = {
-                    if (busy) return@SettingCard
-                    try {
-                        importLauncher.launch(arrayOf("application/json", "text/plain"))
-                    } catch (t: Throwable) {
-                        show("Не удалось открыть выбор файла: ${t.javaClass.simpleName}", false)
-                    }
-                },
+                onClick = { scanAndShowImport() },
             )
             if (message != null) {
                 Spacer(Modifier.height(8.dp))
@@ -702,6 +905,81 @@ private fun SleepOption(
             color = if (selected) Accent else TextPrimary,
             fontSize = 14.sp,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
+    }
+}
+
+@Composable
+private fun BackupOption(
+    cand: SettingsBackupFiles.Candidate,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    var focused by remember { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clip(shape)
+            .background(if (focused) VkBlue.copy(alpha = 0.35f) else SurfaceDark2, shape)
+            .tvClickable(shape = shape, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+    ) {
+        Text(
+            cand.displayName,
+            color = TextPrimary,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            cand.subtitle(),
+            color = TextSecondary,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            cand.location,
+            color = TextSecondary.copy(alpha = 0.75f),
+            fontSize = 10.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun HeaderFieldOption(
+    label: String,
+    value: String,
+    focusRequester: FocusRequester? = null,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    var focused by remember { mutableStateOf(false) }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp)
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
+            .onFocusChanged { focused = it.isFocused }
+            .clip(shape)
+            .background(if (focused) VkBlue.copy(alpha = 0.35f) else SurfaceDark2, shape)
+            .tvClickable(shape = shape, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+    ) {
+        Text(label, color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            value,
+            color = TextPrimary,
+            fontSize = 13.sp,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
