@@ -68,6 +68,25 @@ Debug и release подписаны отладочным ключом Android De
 
 **Не подходит:** Samsung (Tizen), LG (webOS) и любые ТВ без Android TV / Google TV.
 
+## Скриншоты
+
+Скриншоты разделов (эмулятор Android TV, 1920×1080):
+
+| Файл | Раздел |
+|---|---|
+| `docs/screenshots/01-home.png` | Главная — плитки действий (Моя музыка, Перемешать всё, Случайный трек, Скачанные треки), карточка «Моя музыка» и мини-плеер |
+| `docs/screenshots/02-music.png` | «Моя музыка» — список треков пользователя VK |
+| `docs/screenshots/03-playlists.png` | «Плейлисты» — плейлисты аккаунта VK |
+| `docs/screenshots/04-downloads.png` | «Скачанные треки» — офлайн-плеер |
+| `docs/screenshots/05-search.png` | «Поиск» — экранная клавиатура TV (Рус/Eng/123) |
+| `docs/screenshots/06-equalizer.png` | «Эквалайзер» — пресеты и полосы (шаг 0.5 дБ) |
+| `docs/screenshots/07-player.png` | «Плеер» — обложка, прогресс, управление, текст песни, очередь, скорость |
+| `docs/screenshots/08-settings.png` | «Настройки» — Звук и эквалайзер, Аккаунты и стриминг |
+| `docs/screenshots/09-settings-2.png` | «Настройки» — Аудиодвижок, Заголовки браузера, Данные |
+| `docs/screenshots/10-headers-dialog.png` | Диалог «Заголовки браузера» — ручная настройка `Sec-CH-UA` и др. |
+| `docs/screenshots/11-settings-data.png` | «Данные» — экспорт/импорт настроек и кнопки через диспетчер файлов (SAF) |
+| `docs/screenshots/12-settings-about.png` | «О приложении» — версия и описание |
+
 ## Сборка
 
 `./gradlew assembleDebug` / `./gradlew assembleRelease` (JDK 21, Android SDK, `local.properties` с `sdk.dir`).
