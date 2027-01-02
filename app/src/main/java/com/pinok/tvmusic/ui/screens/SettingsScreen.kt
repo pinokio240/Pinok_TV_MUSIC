@@ -2,6 +2,8 @@ package com.pinok.tvmusic.ui.screens
 
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -263,6 +265,67 @@ fun SettingsScreen(
                 } else {
                     importCandidates = list
                 }
+            }
+        }
+    }
+
+    // #SAF-BACKUP: дублирующие кнопки — выбор файла через системный диспетчер
+    // файлов (SAF: CreateDocument для экспорта, OpenDocument для импорта).
+    // Основные кнопки (MediaStore Download/PinokTV и папка приложения) остаются.
+    val safExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(SettingsBackup.MIME_JSON),
+    ) { uri ->
+        if (uri != null && !busy) {
+            busy = true
+            scope.launch {
+                val res = try {
+                    withContext(Dispatchers.IO) {
+                        val exported = SettingsBackup.export(
+                            context = context,
+                            store = AppGraph.store,
+                            appVersion = "${BuildConfig.VERSION_NAME} (versionCode ${BuildConfig.VERSION_CODE})",
+                        )
+                        val out = context.applicationContext.contentResolver.openOutputStream(uri)
+                            ?: error("нет доступа к выбранному файлу")
+                        out.use {
+                            it.write(exported.json.toByteArray(Charsets.UTF_8))
+                            it.flush()
+                        }
+                        "Экспортировано: настроек ${exported.settingsCount}, сессия ${exported.sessionCount}, cookies ${exported.cookiesCount}\nФайл: выбранный файл"
+                    }
+                } catch (t: Throwable) {
+                    "Экспорт не удался: ${t.message ?: t.javaClass.simpleName}"
+                }
+                busy = false
+                show(res, res.startsWith("Экспортировано"))
+            }
+        }
+    }
+    val safImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null && !busy) {
+            busy = true
+            scope.launch {
+                showImportProgress("Импорт: читаем файл…")
+                val text = try {
+                    withContext(Dispatchers.IO) {
+                        context.applicationContext.contentResolver.openInputStream(uri)
+                            ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    }
+                } catch (t: Throwable) {
+                    null
+                }
+                if (text.isNullOrBlank()) {
+                    busy = false
+                    show("Не удалось прочитать файл", false)
+                    return@launch
+                }
+                val result = SettingsBackup.import(context, AppGraph.store, text) { step ->
+                    showImportProgress("Импорт: $step")
+                }
+                busy = false
+                show(result.message, result.ok)
             }
         }
     }
@@ -710,6 +773,35 @@ fun SettingsScreen(
                 subtitle = "Найти файлы настроек в «${SettingsBackupFiles.FOLDER_DISPLAY}» и выбрать из списка",
                 trailingText = "Импорт ▸",
                 onClick = { scanAndShowImport() },
+            )
+            // #SAF-BACKUP: дублирующие кнопки — выбор файла через системный диспетчер файлов.
+            SettingCard(
+                icon = Icons.Rounded.Upload,
+                title = "Экспорт через диспетчер файлов",
+                subtitle = "Выбрать место и имя файла в системном диспетчере файлов (SAF)",
+                trailingText = "Выбрать ▸",
+                onClick = {
+                    val name = "pinok_tv_music_" +
+                        SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) + ".json"
+                    try {
+                        safExportLauncher.launch(name)
+                    } catch (t: Throwable) {
+                        show("Диспетчер файлов недоступен: ${t.message ?: t.javaClass.simpleName}", false)
+                    }
+                },
+            )
+            SettingCard(
+                icon = Icons.Rounded.Download,
+                title = "Импорт через диспетчер файлов",
+                subtitle = "Выбрать файл резервной копии в системном диспетчере файлов (SAF)",
+                trailingText = "Выбрать ▸",
+                onClick = {
+                    try {
+                        safImportLauncher.launch(arrayOf("*/*"))
+                    } catch (t: Throwable) {
+                        show("Диспетчер файлов недоступен: ${t.message ?: t.javaClass.simpleName}", false)
+                    }
+                },
             )
             if (message != null) {
                 Spacer(Modifier.height(8.dp))

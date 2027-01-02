@@ -23,6 +23,10 @@ android {
         }
         release {
             isMinifyEnabled = false
+            // #SIGNING (2027-01-02): подпись release тем же отладочным ключом, что и
+            // debug (как в PinoK_1 — локальные сборки подписаны debug-ключом). Без
+            // signingConfigs release-APK выходил unsigned и не устанавливался.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
